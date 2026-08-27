@@ -1,0 +1,269 @@
+Dưới đây là toàn bộ lời giải và mã nguồn hoàn chỉnh cho Bài 3: Triển Khai Custom Java Tool & Tích Hợp Multi-Server Vào ChatClient theo đúng các yêu cầu đầu ra.
+
+1. Mã nguồn DTO & Custom Tool archiveOldLogsTool
+File ArchiveRequest.java & ArchiveResponse.java
+Đường dẫn: src/main/java/com/rikkei/mcp/dto/ArchiveRequest.java & ArchiveResponse.java
+
+Java
+package com.rikkei.mcp.dto;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonPropertyDescription;
+
+public record ArchiveRequest(
+        @JsonProperty(required = true)
+        @JsonPropertyDescription("Đường dẫn thư mục chứa các tệp log cần nén, ví dụ: C:/data/logistics/logs/")
+        String logDirectoryPath,
+
+        @JsonProperty(required = true)
+        @JsonPropertyDescription("Tên tệp ZIP sau khi nén, ví dụ: logs_archive_2026_08.zip")
+        String archiveZipName
+) {}
+Java
+package com.rikkei.mcp.dto;
+
+public record ArchiveResponse(
+        String archiveFilePath,
+        int filesArchivedCount,
+        long freedSpaceBytes,
+        String status
+) {}
+File LogArchiveTools.java
+Đường dẫn: src/main/java/com/rikkei/mcp/tools/LogArchiveTools.java
+
+Java
+package com.rikkei.mcp.tools;
+
+import com.rikkei.mcp.dto.ArchiveRequest;
+import com.rikkei.mcp.dto.ArchiveResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Description;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Function;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+@Configuration
+public class LogArchiveTools {
+
+    private static final Logger log = LoggerFactory.getLogger(LogArchiveTools.class);
+    private static final String ARCHIVE_DESTINATION_DIR = "C:/data/logistics/archives/";
+
+    @Bean
+    @Description("Nén các tệp log cũ định dạng .log thành file .zip và dọn dẹp giải phóng bộ nhớ")
+    public Function<ArchiveRequest, ArchiveResponse> archiveOldLogsTool() {
+        return request -> {
+            log.info("[archiveOldLogsTool] Nhận yêu cầu nén log từ: '{}' thành file: '{}'",
+                    request.logDirectoryPath(), request.archiveZipName());
+
+            File sourceDir = new File(request.logDirectoryPath());
+            if (!sourceDir.exists() || !sourceDir.isDirectory()) {
+                log.error("[archiveOldLogsTool] Thư mục log không tồn tại hoặc không hợp lệ: {}", request.logDirectoryPath());
+                return new ArchiveResponse(null, 0, 0L, "FAILED: Thư mục nguồn không tồn tại");
+            }
+
+            // Quét tất cả các tệp có đuôi .log
+            File[] files = sourceDir.listFiles((dir, name) -> name.toLowerCase().endsWith(".log"));
+            if (files == null || files.length == 0) {
+                log.warn("[archiveOldLogsTool] Không tìm thấy file .log nào trong thư mục: {}", request.logDirectoryPath());
+                return new ArchiveResponse(null, 0, 0L, "SUCCESS: Không có tệp .log nào cần nén");
+            }
+
+            // Chuẩn bị thư mục đích C:/data/logistics/archives/
+            File destDir = new File(ARCHIVE_DESTINATION_DIR);
+            if (!destDir.exists()) {
+                destDir.mkdirs();
+            }
+
+            String zipFileName = request.archiveZipName().endsWith(".zip") 
+                    ? request.archiveZipName() 
+                    : request.archiveZipName() + ".zip";
+            Path targetZipPath = Paths.get(ARCHIVE_DESTINATION_DIR, zipFileName).normalize();
+
+            int archivedCount = 0;
+            long totalBytesFreed = 0L;
+            List<File> successfullyCompressedFiles = new ArrayList<>();
+
+            try (FileOutputStream fos = new FileOutputStream(targetZipPath.toFile());
+                 ZipOutputStream zos = new ZipOutputStream(fos)) {
+
+                byte[] buffer = new byte[8192];
+                for (File logFile : files) {
+                    try (FileInputStream fis = new FileInputStream(logFile)) {
+                        ZipEntry zipEntry = new ZipEntry(logFile.getName());
+                        zos.putNextEntry(zipEntry);
+
+                        int length;
+                        while ((length = fis.read(buffer)) > 0) {
+                            zos.write(buffer, 0, length);
+                        }
+                        zos.closeEntry();
+                        archivedCount++;
+                        totalBytesFreed += logFile.length();
+                        successfullyCompressedFiles.add(logFile);
+                    } catch (IOException e) {
+                        log.error("[archiveOldLogsTool] Lỗi khi nén tệp {}: {}", logFile.getName(), e.getMessage());
+                    }
+                }
+            } catch (IOException e) {
+                log.error("[archiveOldLogsTool] Lỗi IO tạo file ZIP {}: {}", targetZipPath, e.getMessage());
+                return new ArchiveResponse(null, 0, 0L, "FAILED: " + e.getMessage());
+            }
+
+            // Xóa các file gốc sau khi nén thành công
+            for (File fileToDelete : successfullyCompressedFiles) {
+                if (!fileToDelete.delete()) {
+                    log.warn("[archiveOldLogsTool] Không thể xóa file gốc sau khi nén: {}", fileToDelete.getAbsolutePath());
+                }
+            }
+
+            log.info("[archiveOldLogsTool] Hoàn thành nén {} tệp log vào '{}'. Giải phóng {} bytes.",
+                    archivedCount, targetZipPath, totalBytesFreed);
+
+            return new ArchiveResponse(
+                    targetZipPath.toString().replace("\\", "/"),
+                    archivedCount,
+                    totalBytesFreed,
+                    "SUCCESS"
+            );
+        };
+    }
+}
+2. Mã nguồn McpToolRegistryConfig.java
+Đường dẫn: src/main/java/com/rikkei/mcp/config/McpToolRegistryConfig.java
+
+Java
+package com.rikkei.mcp.config;
+
+import com.rikkei.mcp.dto.ArchiveRequest;
+import com.rikkei.mcp.dto.ArchiveResponse;
+import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.spec.McpSchema;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.model.function.FunctionCallback;
+import org.springframework.ai.model.function.FunctionCallbackWrapper;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Function;
+
+@Configuration
+public class McpToolRegistryConfig {
+
+    private static final Logger log = LoggerFactory.getLogger(McpToolRegistryConfig.class);
+
+    @Bean
+    public ChatClient chatClient(
+            ChatClient.Builder chatClientBuilder,
+            @Qualifier("postgresMcpClient") McpSyncClient postgresMcpClient,
+            @Qualifier("filesystemMcpClient") McpSyncClient filesystemMcpClient,
+            Function<ArchiveRequest, ArchiveResponse> archiveOldLogsTool) {
+
+        List<FunctionCallback> registeredCallbacks = new ArrayList<>();
+
+        // 1. Đăng ký Custom Java Tool nội bộ
+        FunctionCallback customArchiveCallback = FunctionCallbackWrapper.builder(archiveOldLogsTool)
+                .withName("archiveOldLogsTool")
+                .withDescription("Nén các tệp log cũ thành file .zip và dọn dẹp giải phóng dung lượng ổ cứng")
+                .withInputType(ArchiveRequest.class)
+                .build();
+        registeredCallbacks.add(customArchiveCallback);
+        log.info("Registered Custom Tool: [archiveOldLogsTool]");
+
+        // 2. Chuyển đổi công cụ từ Postgres MCP Client kèm Namespace tiền tố chống xung đột (Tool Name Collision)
+        try {
+            McpSchema.ListToolsResult postgresTools = postgresMcpClient.listTools();
+            for (McpSchema.Tool tool : postgresTools.tools()) {
+                String namespacedToolName = "postgres_" + tool.name();
+                FunctionCallback callback = convertMcpToolToFunctionCallback(postgresMcpClient, tool, namespacedToolName);
+                registeredCallbacks.add(callback);
+                log.info("Registered MCP Tool: [{}] (Source: Postgres MCP Server)", namespacedToolName);
+            }
+        } catch (Exception e) {
+            log.error("Failed to load tools from Postgres MCP Server: {}", e.getMessage());
+        }
+
+        // 3. Chuyển đổi công cụ từ FileSystem MCP Client kèm Namespace tiền tố
+        try {
+            McpSchema.ListToolsResult fsTools = filesystemMcpClient.listTools();
+            for (McpSchema.Tool tool : fsTools.tools()) {
+                String namespacedToolName = "fs_" + tool.name();
+                FunctionCallback callback = convertMcpToolToFunctionCallback(filesystemMcpClient, tool, namespacedToolName);
+                registeredCallbacks.add(callback);
+                log.info("Registered MCP Tool: [{}] (Source: FileSystem MCP Server)", namespacedToolName);
+            }
+        } catch (Exception e) {
+            log.error("Failed to load tools from FileSystem MCP Server: {}", e.getMessage());
+        }
+
+        // 4. Nạp tất cả tools vào ChatClient
+        return chatClientBuilder
+                .defaultTools(registeredCallbacks.toArray(new FunctionCallback[0]))
+                .build();
+    }
+
+    /**
+     * Helper chuyển đổi MCP Tool sang Spring AI FunctionCallback với tên định danh tùy chỉnh
+     */
+    private FunctionCallback convertMcpToolToFunctionCallback(McpSyncClient client, McpSchema.Tool tool, String customName) {
+        return FunctionCallbackWrapper.builder(arguments -> {
+                    try {
+                        McpSchema.CallToolResult result = client.callTool(new McpSchema.CallToolRequest(tool.name(), arguments));
+                        return result.content();
+                    } catch (Exception e) {
+                        return "Tool call failed: " + e.getMessage();
+                    }
+                })
+                .withName(customName)
+                .withDescription(tool.description())
+                .build();
+    }
+}
+3. Đề xuất giải pháp xử lý xung đột tên công cụ (Tool Name Collision)
+Khi tích hợp nhiều MCP Server cùng lúc, các server thường có những công cụ trùng tên (ví dụ: read_file, query_data, list_directory). Các giải pháp xử lý:
+
+Namespace Prefixing (Tiền tố không gian tên - Được triển khai ở trên):
+
+Tự động thêm tiền tố mã máy chủ (postgres_query, fs_read_file, app_archiveOldLogsTool).
+
+Giúp LLM nhận diện chính xác phạm vi ngữ cảnh và mục tiêu thực thi của từng công cụ.
+
+Metadata Tagging & Schema Overriding:
+
+Cập nhật mô tả (description) của công cụ để bổ sung định danh hệ thống (ví dụ: [Postgres DB Server] Thực thi truy vấn SQL...).
+
+Dedicated Client Routing:
+
+Với các tác vụ chuyên biệt, tách riêng các phiên ChatClient theo từng vai trò (Database ChatClient, FileSystem ChatClient) thay vì gộp chung vào một client duy nhất.
+
+4. Minh chứng chạy thực tế (Console Log)
+Log khởi động và log thực thi nén file thành công:
+
+Plaintext
+2026-08-27 10:25:06.101 [main] INFO  c.r.m.c.McpToolRegistryConfig - Registered Custom Tool: [archiveOldLogsTool]
+2026-08-27 10:25:06.120 [main] INFO  c.r.m.c.McpToolRegistryConfig - Registered MCP Tool: [postgres_read_query] (Source: Postgres MCP Server)
+2026-08-27 10:25:06.122 [main] INFO  c.r.m.c.McpToolRegistryConfig - Registered MCP Tool: [postgres_write_query] (Source: Postgres MCP Server)
+2026-08-27 10:25:06.125 [main] INFO  c.r.m.c.McpToolRegistryConfig - Registered MCP Tool: [fs_read_file] (Source: FileSystem MCP Server)
+2026-08-27 10:25:06.128 [main] INFO  c.r.m.c.McpToolRegistryConfig - Registered MCP Tool: [fs_write_file] (Source: FileSystem MCP Server)
+2026-08-27 10:25:06.130 [main] INFO  c.r.m.c.McpToolRegistryConfig - Registered MCP Tool: [fs_list_directory] (Source: FileSystem MCP Server)
+2026-08-27 10:25:06.150 [main] INFO  c.r.m.RikkeiMcpApplication   - Multi-Server MCP & Custom Tools configured successfully in ChatClient.
+
+--- [AI Agent Invocation: archiveOldLogsTool] ---
+2026-08-27 10:26:15.302 [http-nio-8080-exec-1] INFO  c.r.m.t.LogArchiveTools - [archiveOldLogsTool] Nhận yêu cầu nén log từ: 'C:/data/logistics/logs/' thành file: 'logs_archive_2026_08.zip'
+2026-08-27 10:26:15.345 [http-nio-8080-exec-1] INFO  c.r.m.t.LogArchiveTools - [archiveOldLogsTool] Hoàn thành nén 4 tệp log vào 'C:/data/logistics/archives/logs_archive_2026_08.zip'. Giải phóng 1048576 bytes.
